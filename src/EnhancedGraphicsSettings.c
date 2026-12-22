@@ -13,7 +13,9 @@
 enum { CULL_VANILLA = 1, CULL_SIX_PLANES, CULL_DIRECT, CULL_DIRECT_ULTRA };
 enum { S_CULL, S_RANGE, S_FADE, S_BLUR, S_ROOM_VEIL, S_SOFT_FOG,
        S_FOG_START, S_FOG_END, S_FOG_RED, S_FOG_GREEN, S_FOG_BLUE, S_MARGIN,
-       S_FULL_TEXTURES, S_MAX_ANISO, S_COUNT };
+       S_FULL_TEXTURES, S_MAX_ANISO, S_TERRAIN_ENABLED, S_TERRAIN_RADIUS, S_COUNT };
+enum { TERRAIN_MAX_RADIUS = 100, TERRAIN_MARGIN = 6 };
+typedef struct { int radius, high, low, candidates; } TerrainBudget;
 
 typedef struct { float x, y, z; } Vec3;
 typedef struct {
@@ -52,6 +54,7 @@ typedef void (APIENTRY *BufferSubDataFn)(unsigned target, ptrdiff_t offset, ptrd
 typedef void (*TextureFilterFn)(uint32_t flags);
 typedef void (*TextureUploadFn)(uint8_t *texture, void *image);
 typedef uint8_t (*SectorTestFn)(Frustum *frustum, const SectorBounds *bounds);
+typedef uint8_t (*TerrainUpdateFn)(uint8_t *terrain);
 typedef void (*RoomVeilDrawFn)(void *mesh, int part);
 typedef void (APIENTRY *TexParameterfFn)(unsigned target, unsigned name, float value);
 typedef void (APIENTRY *GetFloatvFn)(unsigned name, float *value);
@@ -71,6 +74,10 @@ static RenderGlobalsFn next_render_globals;
 static TextureFilterFn next_asset_anisotropy;
 static TextureUploadFn next_queued_texture;
 static SectorTestFn next_sector_test;
+static TerrainUpdateFn next_terrain_update;
+static int active_terrain_radius = -1;
+static TerrainBudget terrain_budget;
+static volatile LONG64 last_terrain_log;
 static SRWLOCK apply_lock = SRWLOCK_INIT;
 static volatile LONG mode = CULL_VANILLA;
 static volatile LONG range_m = 0;
@@ -127,6 +134,16 @@ static CodePatch direct_patches[] = {
  * room visibility state is zero. */
 static CodePatch ultra_patches[] = {
     { 0x5B440, 2, {0x75,0x3D}, {0xEB,0x3D}, 0 },
+};
+
+/* Terrain has its own texture pools and candidate list. These are startup
+ * patches: the engine allocates and retains the pools until teardown. */
+static CodePatch terrain_patches[] = {
+    { 0x1B5542, 4, {0xBD,0x00,0x00,0x00}, {0}, 0 },
+    { 0x1B556A, 4, {0x15,0x00,0x00,0x00}, {0}, 0 },
+    { 0x1B5574, 4, {0x2B,0x00,0x00,0x00}, {0}, 0 },
+    { 0x1B6D59, 4, {0xBD,0x00,0x00,0x00}, {0}, 0 },
+    { 0x326E50, 4, {0x20,0x67,0x96,0x4B}, {0}, 0 },
 };
 
 /* The mesh update tests obstruction bit 0 at mesh+0x23c. Taking its usual
@@ -195,6 +212,11 @@ static const HearthSettingV1 defs[S_COUNT] = {
       L"Loads the highest available mip of resource textures, subject to the GPU size limit. May use more VRAM. Restart the game after changing.", NULL, 0, 0, 1, 1 },
     { sizeof(HearthSettingV1), HEARTH_BOOL, L"MaxAnisotropicFiltering", L"Max anisotropic filtering", NULL,
       L"Uses up to 16x anisotropy on mipmapped, linearly filtered 2D resource textures. Restart the game after changing.", NULL, 0, 0, 1, 1 },
+    { sizeof(HearthSettingV1), HEARTH_BOOL, L"EnhancedTerrainStreaming", L"Enhanced terrain streaming", NULL,
+      L"Automatically sizes terrain resource pools and candidate storage. Requires a game restart. Off restores vanilla terrain.", L"section:Terrain", 1, 0, 1, 1 },
+    { sizeof(HearthSettingV1), HEARTH_INT, L"TerrainRadius", L"Terrain radius (m)", NULL,
+      L"-1 (automatic) uses culling distance plus 6m; 0 uses the stock 44.4m radius with expanded pools. Automatic is capped at 100m. Restart after changes, including culling distance in automatic mode.",
+      L"section:Terrain;needs:EnhancedTerrainStreaming", -1, -1, TERRAIN_MAX_RADIUS, 1 },
 };
 
 static void report(const wchar_t *message, int bad)
@@ -839,6 +861,115 @@ static LONG setting_integer(double value, LONG minimum, LONG maximum, LONG fallb
     return (LONG)value;
 }
 
+/* Observe the native terrain update after it has allocated/recycled tiles.
+ * The main-view bit and the terrain-only draw rejection bit are independent. */
+static uint8_t terrain_update(uint8_t *terrain)
+{
+    uint8_t result = next_terrain_update(terrain);
+    LONG64 now = (LONG64)GetTickCount64();
+    LONG64 previous = InterlockedCompareExchange64(&last_terrain_log, 0, 0);
+    if (previous && now - previous < 10000) return result;
+    if (!readable(terrain, 0x1C8) || *(int32_t *)(terrain + 0x188) == 0) return result;
+    if (InterlockedCompareExchange64(&last_terrain_log, now, previous) != previous) return result;
+
+    int32_t count = *(int32_t *)(terrain + 0x1B8);
+    int32_t capacity = terrain_budget.candidates;
+    uint8_t **tiles = *(uint8_t ***)(terrain + 0x1C0);
+    if (count < 0 || count > capacity || (count && !readable(tiles, (size_t)count * sizeof(*tiles)))) {
+        report(L"Terrain diagnostics: unexpected candidate list layout.", 0);
+        return result;
+    }
+    int visible = 0, rejected = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        if (!readable(tiles[i], 0x444)) continue;
+        if (*(uint32_t *)(tiles[i] + 0xE0) & 1) {
+            ++visible;
+            if (*(uint32_t *)(tiles[i] + 0x440) & 4) ++rejected;
+        }
+    }
+    wchar_t line[220];
+    _snwprintf(line, COUNT(line), L"Terrain: pool=%d, free high=%d, free low=%d, candidates=%d/%d, main-view=%d, main-view without drawable tile=%d.",
+               *(int32_t *)(terrain + 0x188), *(int32_t *)(terrain + 0x1A8),
+               *(int32_t *)(terrain + 0x198), count, capacity, visible, rejected);
+    report(line, 0);
+    return result;
+}
+
+static int requested_terrain_radius(const double *values)
+{
+    if (values[S_TERRAIN_ENABLED] < 0.5) return -2;
+    LONG radius = setting_integer(values[S_TERRAIN_RADIUS], -1, TERRAIN_MAX_RADIUS, -1);
+    if (radius >= 0) return (int)radius;
+    LONG culling = setting_integer(values[S_RANGE], 0, 250, 40);
+    if (!culling) culling = 40;
+    radius = culling + TERRAIN_MARGIN;
+    return radius > TERRAIN_MAX_RADIUS ? TERRAIN_MAX_RADIUS : (int)radius;
+}
+
+/* The cells centered inside a circle are contained in a circle expanded by
+ * half a cell diagonal. This bounds the count even with an offset grid. */
+static int terrain_tile_bound(double radius)
+{
+    double expanded = radius + 6.0 / sqrt(2.0);
+    return (int)ceil(3.141592653589793 * expanded * expanded / 36.0) + 4;
+}
+
+static TerrainBudget calculate_terrain_budget(int radius)
+{
+    double distance = radius == 0 ? 44.4 : (double)radius;
+    TerrainBudget budget = { radius, terrain_tile_bound(fmin(15.0, distance)),
+                             terrain_tile_bound(distance), 0 };
+    budget.candidates = budget.high + budget.low;
+    return budget;
+}
+
+static void initialize_terrain(int requested, const HearthCallHookApiV1 *calls)
+{
+    active_terrain_radius = -2;
+    if (requested < 0) return;
+
+    static const uint8_t candidate_allocation[] = {0x48,0xC7,0x44,0x24,0x20,0xBD,0,0,0};
+    static const uint8_t high_pool[] = {0xC7,0x83,0xA8,0x01,0,0,0x15,0,0,0};
+    static const uint8_t low_pool[] = {0xC7,0x83,0x98,0x01,0,0,0x2B,0,0,0};
+    static const uint8_t candidate_limit[] = {0x81,0xBA,0xB8,0x01,0,0,0xBD,0,0,0};
+    static const uint8_t radius[] = {0x20,0x67,0x96,0x4B};
+    if (!active_signature(0x1B553D, candidate_allocation, sizeof(candidate_allocation)) ||
+        !active_signature(0x1B5564, high_pool, sizeof(high_pool)) ||
+        !active_signature(0x1B556E, low_pool, sizeof(low_pool)) ||
+        !active_signature(0x1B6D53, candidate_limit, sizeof(candidate_limit)) ||
+        !active_signature(0x326E50, radius, sizeof(radius))) {
+        report(L"Terrain streaming signatures unavailable. Using vanilla terrain.", 1);
+        return;
+    }
+    TerrainBudget budget = calculate_terrain_budget(requested);
+    float radius_cm = requested == 0 ? 4440.0f : requested * 100.0f;
+    float radius_squared = radius_cm * radius_cm;
+    memcpy(terrain_patches[0].replacement, &budget.candidates, 4);
+    memcpy(terrain_patches[1].replacement, &budget.high, 4);
+    memcpy(terrain_patches[2].replacement, &budget.low, 4);
+    memcpy(terrain_patches[3].replacement, &budget.candidates, 4);
+    memcpy(terrain_patches[4].replacement, &radius_squared, 4);
+    int success = set_group(terrain_patches, COUNT(terrain_patches), 1);
+    if (!success) {
+        report(L"Terrain streaming patches unavailable. Check the Hearth log.", 1);
+        return;
+    }
+    terrain_budget = budget;
+    active_terrain_radius = requested;
+    wchar_t line[220];
+    _snwprintf(line, COUNT(line), L"Terrain streaming: %.1fm horizontal radius, %d high + %d low resource slots, %d candidates.",
+               radius_cm / 100.0, budget.high, budget.low, budget.candidates);
+    report(line, 0);
+
+    HearthHookResult audit = { .size = sizeof(audit) };
+    int status = calls->Install(MOD_ID, game + 0x1B81F7, game + 0x1B6AA0,
+                               (void *)terrain_update, (void **)&next_terrain_update, &audit);
+    if (status != 0 || !audit.handle || !next_terrain_update || (audit.flags & (8 | 16))) {
+        if (audit.handle) hooks->Remove(MOD_ID, audit.handle);
+        report(L"Terrain streaming diagnostics unavailable.", 0);
+    }
+}
+
 static void apply_settings(void *user, uint32_t page, const double *values, uint32_t count)
 {
     (void)user; (void)page;
@@ -908,6 +1039,10 @@ static void apply_settings(void *user, uint32_t page, const double *values, uint
         aniso_active = 0;
     }
     InterlockedExchange(&max_anisotropy, aniso_active);
+
+    int requested_terrain = requested_terrain_radius(values);
+    if (active_terrain_radius != -1 && requested_terrain != active_terrain_radius)
+        report(L"Terrain streaming change saved. Restart the game to apply it.", 0);
 
     wchar_t line[220];
     _snwprintf(line, COUNT(line) - 1, L"Applied: culling=%ld range=%ldm direct=%d/%d ultra=%d fade patches=%d blur patches=%d/%d/%d veil auto=%ld soft fog=%ld.",
@@ -1023,7 +1158,7 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     }
 
     HearthPageV1 page = { sizeof(HearthPageV1), 1, MOD_ID, L"Enhanced Graphics Settings", NULL,
-                          S_COUNT, 0, defs, apply_settings, NULL, L"0.6.1" };
+                          S_COUNT, 0, defs, apply_settings, NULL, L"0.6.3" };
     int handle = settings->RegisterPage(&page);
     if (handle <= 0) {
         remove_renderer_limits(hooks);
@@ -1043,5 +1178,6 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
         settings->GetValue((uint32_t)handle, i, &values[i]);
     }
     apply_settings(NULL, (uint32_t)handle, values, S_COUNT);
-    report(L"Enhanced Graphics Settings 0.6.1 loaded.", 0);
+    initialize_terrain(requested_terrain_radius(values), calls);
+    report(L"Enhanced Graphics Settings 0.6.3 loaded.", 0);
 }
