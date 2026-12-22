@@ -2,7 +2,7 @@
 
 An expanded graphics and rendering configuration menu for Exanima, powered by Hearth Loader.
 
-Enhanced Graphics Settings gives you greater control over how Exanima renders its world. Adjust visibility, draw distance, fog, post-processing and texture quality directly from the in-game mod settings menu. It also includes fixes for native rendering limits that can be reached in complex environments.
+Enhanced Graphics Settings gives you greater control over how Exanima renders its world. Adjust visibility, draw distance, terrain streaming, fog, post-processing and texture quality directly from the in-game mod settings menu. It also includes fixes for native rendering limits that can be reached in complex environments.
 
 The mod is particularly useful with first-person or free camera mods, where the original top-down visibility rules can hide parts of the environment or generate unwanted artifacts.
 
@@ -13,11 +13,26 @@ The mod is particularly useful with first-person or free camera mods, where the 
 ## Installation
 * Install Hearth Loader and close Exanima.
 * Extract the mod archive.
-* Copy the files from [b]HearthLoader/Mods[/b] into the equivalent folder inside your Exanima installation.
+* Copy the files from `HearthLoader/Mods` into the equivalent folder inside your Exanima installation.
 * Launch Exanima and open Hearth Loader's settings menu (F10 by default).
 * Select Enhanced Graphics Settings, adjust the options and click Apply.
 
-Restart the game after changing texture resolution or anisotropic filtering so existing textures are reloaded.
+Restart the game after changing texture resolution, anisotropic filtering or terrain streaming settings.
+
+## Terrain streaming (0.6.3)
+
+Exanima uses a dedicated terrain renderer with separate resource pools and a horizontal streaming radius. The new **Terrain** section automatically sizes these pools and the candidate list for the selected radius.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| Enhanced terrain streaming | On | Automatically sizes the terrain resource pools. Turn off to restore the original terrain limits. |
+| Terrain radius (m) | -1 | Automatic uses culling distance plus 6 m, capped at 100 m. A value of 0 keeps the native 44.4 m radius with expanded pools. Values from 1 to 100 specify a manual radius. |
+
+With the default 40 m culling distance, automatic mode selects a 46 m radius, 37 high-detail resource slots, 225 low-detail resource slots and 262 candidates. The original high-detail radius remains 15 m. If culling distance is set to 0, automatic uses 40 m as its baseline.
+
+Apply changes and restart Exanima, including after changing culling distance while the terrain radius is automatic. Expanded pools can increase VRAM usage and loading time. The terrain settings are experimental and their visual results and performance still require in-game validation.
+
+See the [changelog](CHANGELOG.md) for version history.
 
 ## Updating
 Close the game, replace the mod DLL and .hearth.ini manifest with the files from the new version, then restart. Existing mod settings are retained.
@@ -25,7 +40,7 @@ Close the game, replace the mod DLL and .hearth.ini manifest with the files from
 ## Compatibility and performance
 Graphics modifications that independently change native culling, fog or render hooks may conflict.
 
-The original top-down camera can still be used. Extended visibility is optional. Direct Frustum Ultra, higher-resolution textures and longer draw distances can increase graphics workload and provoke crashes, so choose the settings that suit your hardware or lower this mod's settings if you experience stuttering or crashes.
+The original top-down camera can still be used. Extended visibility is optional. Direct Frustum Ultra, higher-resolution textures, larger terrain pools and longer draw distances can increase graphics workload and provoke crashes, so choose the settings that suit your hardware or lower this mod's settings if you experience stuttering or crashes.
 
 ## Uninstallation
 Close Exanima and remove HearthEnhancedGraphics.dll and HearthEnhancedGraphics.hearth.ini from the HearthLoader/Mods folder.
