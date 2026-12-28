@@ -1,5 +1,28 @@
 # What's New in Enhanced Graphics Settings
 
+## 0.7.2 — Indoor ambient light
+
+- Adds an **Ambient Light** section with an on/off switch, RGB controls and strength, all on a 0–255 scale where applicable. The switch defaults to Off. The starting color is white and the starting strength is 10.
+- Adds diffuse fill to the native ambient lighting term, including surfaces with no existing indirect light. Applies in the main gameplay view with any culling mode and updates without restarting.
+- Suspends the fill in native outdoor environments and preserves the existing sky, radial fog and lighting settings.
+- Displays a single header for each of the **Terrain**, **Sky** and **Ambient Light** sections in Hearth.
+
+## 0.7.1 — Procedural sky OpenGL lifecycle fix
+
+- Explicitly deletes the sky shader program and vertex array in their owning OpenGL context when returning indoors, disabling the sky, or shutting down the renderer.
+- Hooks the native renderer shutdown before `wglMakeCurrent(NULL, NULL)` and `wglDeleteContext`, with GPU command completion before context destruction.
+- Recreates sky resources on demand when entering another outdoor scene. The sky is enabled only when both its drawing and shutdown hooks are available.
+- Addresses a missing cleanup path identified after an NVIDIA driver crash on game exit. Lifecycle tests passed on NVIDIA OpenGL 4.6. In-game exit validation is pending.
+
+## 0.7.0 — Procedural outdoor sky (experimental)
+
+- Adds a **Sky** section with procedural sky rendering and an automatic outdoor radial-fog color override.
+- Detects the native outdoor environment flag and validates the primary gameplay perspective viewport before drawing.
+- Uses the game's sunlight direction and color, ambient palette, cloudiness, wind and current rain intensity to render a sky, sun and drifting clouds. No custom skybox textures are required.
+- The sky follows the actual per-pass camera rotation and projection and has no geometric distance limit.
+- The outdoor fog override matches the procedural horizon color while retaining the configured fog distances and indoor colors.
+- Both options are enabled by default and can be toggled while playing. Compiled and tested on an NVIDIA OpenGL 4.6 context, including depth preservation and state restoration. In-game arena validation is pending.
+
 ## 0.6.3 — Automatic terrain streaming
 
 - Adds a dedicated **Terrain** section in the Enhanced Graphics Settings page.

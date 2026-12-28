@@ -2,7 +2,7 @@
 
 An expanded graphics and rendering configuration menu for Exanima, powered by Hearth Loader.
 
-Enhanced Graphics Settings gives you greater control over how Exanima renders its world. Adjust visibility, draw distance, terrain streaming, fog, post-processing and texture quality directly from the in-game mod settings menu. It also includes fixes for native rendering limits that can be reached in complex environments.
+Enhanced Graphics Settings gives you greater control over how Exanima renders its world. Adjust visibility, draw distance, terrain streaming, fog, outdoor skies, indoor ambient light, post-processing and texture quality directly from the in-game mod settings menu. It also includes fixes for native rendering limits that can be reached in complex environments.
 
 The mod is particularly useful with first-person or free camera mods, where the original top-down visibility rules can hide parts of the environment or generate unwanted artifacts.
 
@@ -18,6 +18,16 @@ The mod is particularly useful with first-person or free camera mods, where the 
 * Select Enhanced Graphics Settings, adjust the options and click Apply.
 
 Restart the game after changing texture resolution, anisotropic filtering or terrain streaming settings.
+
+## Indoor ambient light (0.7.2)
+
+Open the **Ambient Light** section and enable **Ambient Light** to add diffuse fill in interiors. The switch defaults to **Off**, the color defaults to white (255 per channel), and **Ambient Strength** defaults to **10**. Color and strength range from 0 to 255. A strength of 0 disables the fill.
+
+Changes apply immediately with any culling mode. The fill is suspended in native outdoor environments and resumes indoors. Previously saved settings are retained when updating.
+
+## Procedural sky (0.7.0)
+
+The **Sky** section enables a procedural sky for native outdoor environments. The sun follows the game's light direction and color, and clouds respond to the game's cloudiness, wind and rain. **Match outdoor fog to horizon** uses the procedural horizon color when the mod's radial fog is active. Both settings are enabled by default and can be changed during gameplay.
 
 ## Terrain streaming (0.6.3)
 

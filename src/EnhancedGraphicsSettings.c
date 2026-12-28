@@ -6,6 +6,7 @@
 #include <wchar.h>
 #include "hearth_sdk.h"
 #include "renderer_limits.h"
+#include "procedural_sky.h"
 
 #define MOD_ID L"HearthEnhancedGraphics"
 #define GAME_VERSION L"EX-00602000-F12F27F3"
@@ -13,7 +14,8 @@
 enum { CULL_VANILLA = 1, CULL_SIX_PLANES, CULL_DIRECT, CULL_DIRECT_ULTRA };
 enum { S_CULL, S_RANGE, S_FADE, S_BLUR, S_ROOM_VEIL, S_SOFT_FOG,
        S_FOG_START, S_FOG_END, S_FOG_RED, S_FOG_GREEN, S_FOG_BLUE, S_MARGIN,
-       S_FULL_TEXTURES, S_MAX_ANISO, S_TERRAIN_ENABLED, S_TERRAIN_RADIUS, S_COUNT };
+       S_FULL_TEXTURES, S_MAX_ANISO, S_TERRAIN_ENABLED, S_TERRAIN_RADIUS, S_SKY, S_SKY_FOG,
+       S_AMBIENT, S_AMBIENT_RED, S_AMBIENT_BLUE, S_AMBIENT_GREEN, S_AMBIENT_STRENGTH, S_COUNT };
 enum { TERRAIN_MAX_RADIUS = 100, TERRAIN_MARGIN = 6 };
 typedef struct { int radius, high, low, candidates; } TerrainBudget;
 
@@ -103,11 +105,13 @@ static volatile LONG reported_anisotropy = 0;
 static volatile LONG reported_full_textures = 0;
 static PVOID volatile fog_viewport;
 static volatile LONG fog_shader_mask = 0;
+static volatile LONG ambient_template_ready, ambient_fill, reported_ambient;
 static volatile LONG reported_fog = 0;
 
 /* FogPos is unused in the stock world shaders in this build. Publish start,
  * end, packed RGB and a marker in its four floats when our fog is active. */
 #define FOG_MARKER 10000000.0f
+#define AMBIENT_ONLY (-16777218.0f)
 #define GL_UNIFORM_BUFFER 0x8A11u
 #define GL_TEXTURE_2D 0x0DE1u
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FEu
@@ -216,7 +220,23 @@ static const HearthSettingV1 defs[S_COUNT] = {
       L"Automatically sizes terrain resource pools and candidate storage. Requires a game restart. Off restores vanilla terrain.", L"section:Terrain", 1, 0, 1, 1 },
     { sizeof(HearthSettingV1), HEARTH_INT, L"TerrainRadius", L"Terrain radius (m)", NULL,
       L"-1 (automatic) uses culling distance plus 6m; 0 uses the stock 44.4m radius with expanded pools. Automatic is capped at 100m. Restart after changes, including culling distance in automatic mode.",
-      L"section:Terrain;needs:EnhancedTerrainStreaming", -1, -1, TERRAIN_MAX_RADIUS, 1 },
+      L"needs:EnhancedTerrainStreaming", -1, -1, TERRAIN_MAX_RADIUS, 1 },
+    { sizeof(HearthSettingV1), HEARTH_BOOL, L"ProceduralSky", L"Procedural sky", NULL,
+      L"Draws a procedural sky in native outdoor environments, using the game's sunlight, ambient palette, clouds, wind and rain. Experimental.",
+      L"section:Sky", 1, 0, 1, 1 },
+    { sizeof(HearthSettingV1), HEARTH_BOOL, L"MatchOutdoorFog", L"Match outdoor fog to horizon", NULL,
+      L"Uses the procedural sky's horizon color for soft distance fog in outdoor environments. Indoor fog and the configured fog distances are preserved.",
+      L"needs:ProceduralSky", 1, 0, 1, 1 },
+    { sizeof(HearthSettingV1), HEARTH_BOOL, L"AmbientLight", L"Ambient Light", NULL,
+      L"Adds diffuse fill light indoors. Automatically suspended in native outdoor environments.", L"section:Ambient Light", 0, 0, 1, 1 },
+    { sizeof(HearthSettingV1), HEARTH_INT, L"AmbientRed", L"Ambient Red", NULL,
+      L"Red component of the indoor fill light.", L"needs:AmbientLight", 255, 0, 255, 1 },
+    { sizeof(HearthSettingV1), HEARTH_INT, L"AmbientBlue", L"Ambient Blue", NULL,
+      L"Blue component of the indoor fill light.", L"needs:AmbientLight", 255, 0, 255, 1 },
+    { sizeof(HearthSettingV1), HEARTH_INT, L"AmbientGreen", L"Ambient Green", NULL,
+      L"Green component of the indoor fill light.", L"needs:AmbientLight", 255, 0, 255, 1 },
+    { sizeof(HearthSettingV1), HEARTH_INT, L"AmbientStrength", L"Ambient Strength", NULL,
+      L"Strength of indoor fill. Zero turns it off and 255 applies full strength.", L"needs:AmbientLight", 10, 0, 255, 1 },
 };
 
 static void report(const wchar_t *message, int bad)
@@ -454,7 +474,7 @@ static const ShaderSignature fog_shaders[] = {
  * The same world-space distance convention as the engine's original fog
  * makes the distance transition radial instead of planar. */
 static const char fog_glsl[] =
-    "\nif (FogPos.w > 10000000.0) {\n"
+    "\nif (FogPos.w == 10000001.0 || (FogPos.w <= -8388608.0 && FogPos.z >= 0.0)) {\n"
     "  float hearthFog = smoothstep(FogPos.x, FogPos.y, distance(vrPos.xyz, ViewPos.xyz));\n"
     "{?Shd.BlendMode = 4?}\n"
     "  FragColor.rgb = mix(FragColor.rgb, vec3(1.0), hearthFog);\n"
@@ -464,6 +484,16 @@ static const char fog_glsl[] =
     "  FragColor.rgb = mix(FragColor.rgb, hearthColor, hearthFog);\n"
     "{?END?}\n"
     "}\n";
+
+/* The native ambient term is multiplied by material diffuse colour later.
+ * Inject fill here so it also reaches fragments with no existing GI. */
+static const char ambient_glsl[] =
+    "\n{?Env.Outdoor?}\n{?ELSE?}\n"
+    "if (FogPos.w <= -8388608.0 && FogPos.w >= -33554430.0) {\n"
+    "  uint encodedAmbient = uint(-FogPos.w);\n"
+    "  uint hearthAmbient = encodedAmbient < 16777216u ? encodedAmbient - 8388608u : 8388608u + (encodedAmbient - 16777216u)/2u;\n"
+    "  amb += vec3(float((hearthAmbient >> 16u) & 255u), float((hearthAmbient >> 8u) & 255u), float(hearthAmbient & 255u)) / 255.0;\n"
+    "}\n{?END?}\n";
 
 static uint32_t shader_hash(const char *source, size_t length)
 {
@@ -485,13 +515,22 @@ static int decode_shader(uint8_t *library, const void *source, int size)
     if (decoded <= 1 || !readable(library, 0x80A0)) return decoded;
     char *code = *(char **)(library + 0x8098);
     size_t length = (size_t)decoded - 1;
+    size_t reserve = sizeof(fog_glsl) > sizeof(ambient_glsl) ? sizeof(fog_glsl) : sizeof(ambient_glsl);
     if ((uintptr_t)code < (uintptr_t)library + 0x30 ||
         (uintptr_t)code > (uintptr_t)library + 0x8030 ||
-        length + sizeof(fog_glsl) + 8192 > (uintptr_t)library + 0x8030 - (uintptr_t)code ||
-        !readable(code, length + sizeof(fog_glsl)) || code[length] != '\0') return decoded;
+        length + reserve + 8192 > (uintptr_t)library + 0x8030 - (uintptr_t)code ||
+        !readable(code, length + reserve) || code[length] != '\0') return decoded;
+
+    uint32_t hash = shader_hash(code, length);
+    if (length == 2078 && hash == UINT32_C(0x25A04ADE)) {
+        memcpy(code + length, ambient_glsl, sizeof(ambient_glsl));
+        if (InterlockedExchange(&ambient_template_ready, 1) == 0)
+            report(L"Indoor ambient shader template prepared.", 0);
+        return decoded + (int)sizeof(ambient_glsl) - 1;
+    }
 
     for (size_t i = 0; i < COUNT(fog_shaders); ++i) {
-        if (fog_shaders[i].length != length || fog_shaders[i].hash != shader_hash(code, length)) continue;
+        if (fog_shaders[i].length != length || fog_shaders[i].hash != hash) continue;
         char *last_brace = strrchr(code, '}');
         if (!last_brace || last_brace <= code || last_brace >= code + length) return decoded;
         size_t extra = sizeof(fog_glsl) - 1;
@@ -526,26 +565,42 @@ static void fog_parameters(float result[4], LONG far_cm, LONG start_m, LONG end_
 static void render_globals(uint8_t *renderer, void *scene)
 {
     next_render_globals(renderer, scene);
+    uint8_t *viewport = *(uint8_t **)(game + 0x49C9E0);
     LONG far_cm = InterlockedCompareExchange(&fog_far_cm, 0, 0);
-    if (!InterlockedCompareExchange(&soft_fog, 0, 0) ||
-        InterlockedCompareExchange(&mode, 0, 0) == CULL_VANILLA || far_cm <= 0 ||
-        !InterlockedCompareExchange(&fog_shader_mask, 0, 0) ||
-        !readable(renderer, 0x544) ||
-        *(void **)(game + 0x49C9E0) != InterlockedCompareExchangePointer(&fog_viewport, NULL, NULL)) return;
+    int fog = InterlockedCompareExchange(&soft_fog, 0, 0) &&
+              InterlockedCompareExchange(&mode, 0, 0) != CULL_VANILLA && far_cm > 0 &&
+              InterlockedCompareExchange(&fog_shader_mask, 0, 0) && viewport &&
+              viewport == InterlockedCompareExchangePointer(&fog_viewport, NULL, NULL);
+    LONG fill = InterlockedCompareExchange(&ambient_fill, 0, 0);
+    if (fill && InterlockedCompareExchange(&ambient_template_ready, 0, 0) &&
+        viewport == *(uint8_t **)(game + 0x4F0BF0) && readable(viewport, 0x140) &&
+        *(void **)(viewport + 0x138) == scene && readable(scene, 0x120)) {
+        const uint8_t *environment = *(uint8_t **)((uint8_t *)scene + 0x118);
+        if (!readable(environment, 0x32A) || environment[0x329]) fill = 0;
+    } else fill = 0;
+    if ((!fog && !fill) || !readable(renderer, 0x544)) return;
 
     unsigned global_buffer = *(unsigned *)(renderer + 0x440);
     unsigned material_buffer = *(unsigned *)(renderer + 0x540);
     BindBufferFn bind = *(BindBufferFn *)(game + 0x498BB0);
     BufferSubDataFn update = *(BufferSubDataFn *)(game + 0x498C00);
     if (!global_buffer || !material_buffer || !bind || !update) return;
-    float values[4];
-    fog_parameters(values, far_cm, InterlockedCompareExchange(&fog_start_m, 0, 0),
-                   InterlockedCompareExchange(&fog_end_m, 0, 0), InterlockedCompareExchange(&fog_rgb, 0, 0));
+    float values[4] = {0.0f, 0.0f, AMBIENT_ONLY, 0.0f};
+    if (fog) {
+        LONG rgb = InterlockedCompareExchange(&fog_rgb, 0, 0);
+        (void)outdoor_fog_rgb(scene, viewport, &rgb);
+        fog_parameters(values, far_cm, InterlockedCompareExchange(&fog_start_m, 0, 0),
+                       InterlockedCompareExchange(&fog_end_m, 0, 0), rgb);
+    }
+    /* Encode all 24 RGB bits as exact finite floats, compatible with GLSL 150. */
+    if (fill) values[3] = fill < 8388608 ? -(float)(8388608 + fill) : -(float)(16777216 + 2*(fill-8388608));
     bind(GL_UNIFORM_BUFFER, global_buffer);
     update(GL_UNIFORM_BUFFER, 0xE0, sizeof(values), values);
     bind(GL_UNIFORM_BUFFER, material_buffer);
-    if (InterlockedCompareExchange(&reported_fog, 1, 0) == 0)
+    if (fog && InterlockedCompareExchange(&reported_fog, 1, 0) == 0)
         report(L"Radial fog parameters uploaded to the world shaders.", 0);
+    if (fill && InterlockedCompareExchange(&reported_ambient, 1, 0) == 0)
+        report(L"Indoor ambient fill uploaded to the world shaders.", 0);
 }
 
 static Vec3 add(Vec3 a, Vec3 b) { return (Vec3){ a.x+b.x, a.y+b.y, a.z+b.z }; }
@@ -1028,6 +1083,12 @@ static void apply_settings(void *user, uint32_t page, const double *values, uint
     InterlockedExchange(&fog_end_m, end);
     InterlockedExchange(&fog_rgb, (red << 16) | (green << 8) | blue);
     InterlockedExchange(&soft_fog, requested_fog);
+    configure_procedural_sky(values[S_SKY] >= 0.5, values[S_SKY_FOG] >= 0.5);
+    LONG strength = setting_integer(values[S_AMBIENT_STRENGTH], 0, 255, 10);
+    LONG ambient_red = (setting_integer(values[S_AMBIENT_RED], 0, 255, 255)*strength + 127)/255;
+    LONG ambient_green = (setting_integer(values[S_AMBIENT_GREEN], 0, 255, 255)*strength + 127)/255;
+    LONG ambient_blue = (setting_integer(values[S_AMBIENT_BLUE], 0, 255, 255)*strength + 127)/255;
+    InterlockedExchange(&ambient_fill, values[S_AMBIENT] >= 0.5 ? (ambient_red << 16) | (ambient_green << 8) | ambient_blue : 0);
 
     if (!set_group(texture_resolution_patches, COUNT(texture_resolution_patches), values[S_FULL_TEXTURES] >= 0.5))
         report(L"Full texture resolution setting could not be changed.", 1);
@@ -1093,6 +1154,8 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     if (!install_renderer_limits(game, calls, hooks, log_line))
         report(L"One or more renderer safety hooks could not be installed.", 1);
     install_room_veil_hooks(calls);
+    if (!install_procedural_sky(game, calls, hooks, log_line))
+        report(L"Procedural sky hook unavailable.", 1);
 
     static const uint8_t projection_signature[] = {0x53,0x56,0x48,0x8D,0x64,0x24,0x98,0x66};
     static const uint8_t frustum_signature[] = {0x53,0x57,0x56,0x48,0x8D,0x64,0x24,0x80};
@@ -1158,11 +1221,12 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     }
 
     HearthPageV1 page = { sizeof(HearthPageV1), 1, MOD_ID, L"Enhanced Graphics Settings", NULL,
-                          S_COUNT, 0, defs, apply_settings, NULL, L"0.6.3" };
+                          S_COUNT, 0, defs, apply_settings, NULL, L"0.7.2" };
     int handle = settings->RegisterPage(&page);
     if (handle <= 0) {
         remove_renderer_limits(hooks);
         remove_room_veil_hooks();
+        remove_procedural_sky(hooks);
         if (frustum_handle) hooks->Remove(MOD_ID, frustum_handle);
         if (fog_globals_handle) hooks->Remove(MOD_ID, fog_globals_handle);
         if (fog_decode_handle) hooks->Remove(MOD_ID, fog_decode_handle);
@@ -1179,5 +1243,5 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     }
     apply_settings(NULL, (uint32_t)handle, values, S_COUNT);
     initialize_terrain(requested_terrain_radius(values), calls);
-    report(L"Enhanced Graphics Settings 0.6.3 loaded.", 0);
+    report(L"Enhanced Graphics Settings 0.7.2 loaded.", 0);
 }
