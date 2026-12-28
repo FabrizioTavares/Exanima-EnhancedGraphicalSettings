@@ -1,5 +1,11 @@
 # What's New in Enhanced Graphics Settings
 
+## 0.7.3 — First Person compatibility hotfix
+
+- Restores **Hide room veil** with Hearth First Person 1.3.4.
+- Detects the camera and perspective fields in compatible future builds even when their addresses move. Builds with an unrecognized layout retain native room masks.
+- Room masks return when switching back to top-down view.
+
 ## 0.7.2 — Indoor ambient light
 
 - Adds an **Ambient Light** section with an on/off switch, RGB controls and strength, all on a 0–255 scale where applicable. The switch defaults to Off. The starting color is white and the starting strength is 10.

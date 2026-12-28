@@ -6,6 +6,8 @@ Enhanced Graphics Settings gives you greater control over how Exanima renders it
 
 The mod is particularly useful with first-person or free camera mods, where the original top-down visibility rules can hide parts of the environment or generate unwanted artifacts.
 
+**Hide room veil** hides room masks in Hearth First Person and restores them in top-down view. It supports the verified First Person 1.3.1, 1.3.2 and 1.3.4 builds. Later builds can use the feature automatically when the mod verifies the camera and perspective fields in the installed DLL. If that layout changes, native room masks remain active.
+
 ## Requirements
 * Exanima 0.9.5.2g (64-bit), supported executable fingerprint EX-00602000-F12F27F3.
 * [Hearth Loader](https://github.com/cmfyanon12/Hearth_Loader) 0.9.32 or compatible newer version. Tested with 0.9.33.
