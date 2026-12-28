@@ -273,6 +273,11 @@ typedef struct {
 } FirstPersonLayout;
 
 static const FirstPersonLayout first_person_layouts[] = {
+    { L"1.3.4", 0xA4D7,
+      {0x44,0x8B,0x05,0x92,0x80,0x05,0x00,0x48,0x89,0xCE,0x45,0x85,0xC0,0x0F,0x84,0xDA,0x00,0x00,0x00,
+       0x8B,0x05,0x88,0x80,0x05,0x00,0x85,0xC0,0x0F,0x84,0xCC,0x00,0x00,0x00},
+      0xE63C, {0x4C,0x89,0x2D,0xFD,0x3E,0x05,0x00,0x48,0x89,0x1D,0xFE,0x3E,0x05,0x00},
+      0x62570, 0x62578, 0x62540 },
     { L"1.3.2", 0x4377,
       {0x44,0x8B,0x05,0x32,0x3E,0x05,0x00,0x48,0x89,0xCE,0x45,0x85,0xC0,0x0F,0x84,0xC2,0x00,0x00,0x00,
        0x8B,0x05,0x28,0x3E,0x05,0x00,0x85,0xC0,0x0F,0x84,0xB4,0x00,0x00,0x00},
@@ -293,6 +298,60 @@ static int module_readable(const uint8_t *module, uint32_t rva, size_t length)
            region.AllocationBase == (const void *)module;
 }
 
+static int64_t rip_target(uint32_t instruction_end, const uint8_t *displacement)
+{
+    int32_t relative;
+    memcpy(&relative, displacement, sizeof(relative));
+    return (int64_t)instruction_end + relative;
+}
+
+/* Newer builds can move code and globals. Require the same two flag reads,
+ * shared exit, camera assignment and relative field layout as in 1.3.4. */
+static const FirstPersonLayout *scan_first_person_layout(const uint8_t *module)
+{
+    static FirstPersonLayout match;
+    if (!module_readable(module, 0, sizeof(IMAGE_DOS_HEADER))) return NULL;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)module;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+        !module_readable(module, (uint32_t)dos->e_lfanew, sizeof(IMAGE_NT_HEADERS64))) return NULL;
+    const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(module + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return NULL;
+    uint32_t start = nt->OptionalHeader.BaseOfCode, size = nt->OptionalHeader.SizeOfCode;
+    uint32_t image_size = nt->OptionalHeader.SizeOfImage;
+    if (size < 33 || size > 0x1000000 || start >= image_size || size > image_size-start ||
+        !module_readable(module, start, size)) return NULL;
+
+    const FirstPersonLayout *reference = &first_person_layouts[0];
+    uint32_t active = 0;
+    for (uint32_t rva = start; rva <= start+size-33; ++rva) {
+        const uint8_t *code = module + rva;
+        if (memcmp(code, reference->guard, 3) || memcmp(code+7, reference->guard+7, 8) ||
+            memcmp(code+19, reference->guard+19, 2) || memcmp(code+25, reference->guard+25, 4)) continue;
+        int64_t flag = rip_target(rva+7, code+3);
+        int64_t exit = rip_target(rva+19, code+15);
+        if (flag < 0x30 || flag+12 > image_size || flag % 8 ||
+            rip_target(rva+25, code+21) != flag+8 || exit != rip_target(rva+33, code+29) ||
+            exit <= rva+33 || exit >= start+size || !module_readable(module, (uint32_t)flag, 12)) continue;
+        if (active && active != (uint32_t)flag) return NULL;
+        active = (uint32_t)flag;
+    }
+    if (!active) return NULL;
+
+    uint32_t camera = active-0x30;
+    if (!module_readable(module, camera, 16) || (camera >= start && camera < start+size)) return NULL;
+    static const uint8_t camera_far_read[] = {0x41,0x8B,0x85,0xD0,0x01,0x00,0x00};
+    for (uint32_t rva = start+17; rva <= start+size-14; ++rva) {
+        const uint8_t *code = module + rva;
+        if (memcmp(code, reference->camera_store, 3) || memcmp(code+7, reference->camera_store+7, 3) ||
+            rip_target(rva+7, code+3) != camera || rip_target(rva+14, code+10) != camera+8 ||
+            memcmp(code-17, camera_far_read, sizeof(camera_far_read))) continue;
+        match = (FirstPersonLayout){.version = L"(compatible camera layout)", .active_rva = active,
+                                   .requested_rva = active+8, .camera_rva = camera};
+        return &match;
+    }
+    return NULL;
+}
+
 static const FirstPersonLayout *find_first_person_layout(const uint8_t *module)
 {
     for (size_t i = 0; i < COUNT(first_person_layouts); ++i) {
@@ -306,7 +365,7 @@ static const FirstPersonLayout *find_first_person_layout(const uint8_t *module)
             memcmp(module + layout->camera_store_rva, layout->camera_store, sizeof(layout->camera_store)) == 0)
             return layout;
     }
-    return NULL;
+    return scan_first_person_layout(module);
 }
 
 static int first_person_owns_camera(const uint8_t *module, const FirstPersonLayout *layout,
@@ -1221,7 +1280,7 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     }
 
     HearthPageV1 page = { sizeof(HearthPageV1), 1, MOD_ID, L"Enhanced Graphics Settings", NULL,
-                          S_COUNT, 0, defs, apply_settings, NULL, L"0.7.2" };
+                          S_COUNT, 0, defs, apply_settings, NULL, L"0.7.3" };
     int handle = settings->RegisterPage(&page);
     if (handle <= 0) {
         remove_renderer_limits(hooks);
@@ -1243,5 +1302,5 @@ __declspec(dllexport) void HearthModInitialize(const HearthInitV1 *ctx)
     }
     apply_settings(NULL, (uint32_t)handle, values, S_COUNT);
     initialize_terrain(requested_terrain_radius(values), calls);
-    report(L"Enhanced Graphics Settings 0.7.2 loaded.", 0);
+    report(L"Enhanced Graphics Settings 0.7.3 loaded.", 0);
 }
